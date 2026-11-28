@@ -12,6 +12,11 @@ from collections import Counter
 
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 
+def _time_range(start, end):
+    """'10:40 to 10:45', or with seconds if both are in the same minute: '10:40:00 to 10:40:48'."""
+    if start[11:16] == end[11:16]:
+        return "%s to %s" % (start[11:19], end[11:19])
+    return "%s to %s" % (start[11:16], end[11:16])
 
 def _hhmm(ts):
     return ts[11:16]
@@ -33,6 +38,8 @@ def _facts(alerts, context):
         "processes": events["process_start"],
         "start": _hhmm(min([e["timestamp"] for e in context] + [alerts[0]["timestamp"]])),
         "end": _hhmm(max([e["timestamp"] for e in context] + [alerts[-1]["timestamp"]])),
+                "range": _time_range(min([e["timestamp"] for e in context] + [alerts[0]["timestamp"]]),
+                             max([e["timestamp"] for e in context] + [alerts[-1]["timestamp"]])),
     }
 
 
@@ -56,7 +63,7 @@ def template_report(alerts, context):
             % (f["failed"], who, ip, f["start"], f["end"]),
             "Check if %s is a real account. Block %s if the attempts continue." % (who, ip),
         )
-    if f["blocked"] >= 5 and (f["allowed"] or f["file_reads"]):
+    if f["blocked"] >= 5 and f["file_reads"]:
         return (
             "Possible data theft from %s" % ip,
             "%s scanned %d ports (blocked), then read files and made a large outbound "
@@ -65,9 +72,12 @@ def template_report(alerts, context):
             "Isolate %s, check which files were read, and find out what data was sent out." % ip,
         )
     if f["blocked"] >= 5:
+        tried = f["blocked"] + f["allowed"]
+        result = ("all were blocked" if not f["allowed"]
+                  else "%d were blocked and %d were open" % (f["blocked"], f["allowed"]))
         return (
             "Port scan from %s" % ip,
-            "%s tried %d ports and all were blocked (%s to %s UTC)." % (ip, f["blocked"], f["start"], f["end"]),
+            "%s tried %d ports and %s (%s UTC)." % (ip, tried, result, f["range"]),
             "Watch %s for more activity and block it if the scan continues." % ip,
         )
     if f["forbidden"] >= 3:

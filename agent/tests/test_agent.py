@@ -16,7 +16,7 @@ from ingestion.ingest import main as ingest_main
 from agent.alerts import load_mock_alerts, get_new_alerts
 from agent.correlate import group_alerts, highest_severity
 from agent.investigate import investigate, get_incidents, main as agent_main
-from agent.report import write_report
+from agent.report import template_report, write_report
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "..", "..", "ingestion", "sample_logs")
 
@@ -130,6 +130,19 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(highest_severity([alert(1, "x", sev="low"), alert(2, "x", sev="critical"),
                                            alert(3, "x", sev="medium")]), "critical")
 
-
+class PortScanReportTest(unittest.TestCase):
+    # TC-A20: a port scan with a few open ports is a port scan, not data theft
+    def test_scan_with_open_ports(self):
+        alerts = [{"user": None, "ip": "203.0.113.77", "host": "fw-01",
+                   "timestamp": "2026-11-01T10:40:30Z", "reason": "Port scan"}]
+        ctx = [{"event_type": "connection_blocked", "host": "fw-01",
+                "timestamp": "2026-11-01T10:40:%02dZ" % i} for i in range(18)]
+        ctx += [{"event_type": "connection_allowed", "host": "fw-01",
+                 "timestamp": "2026-11-01T10:40:4%dZ" % i} for i in range(2)]
+        title, summary, _ = template_report(alerts, ctx)
+        self.assertEqual(title, "Port scan from 203.0.113.77")
+        self.assertIn("18 were blocked and 2 were open", summary)
+        self.assertIn("10:40:00 to 10:40:41", summary)
+        
 if __name__ == "__main__":
     unittest.main()
