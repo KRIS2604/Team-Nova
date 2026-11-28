@@ -1,4 +1,4 @@
-"""Tests for the dashboard web app and API (TC-D11 to TC-D17).
+"""Tests for the dashboard web app and API (TC-D11 to TC-D24).
 
 Run from the repo root:
     python -m unittest discover -s dashboard/tests -t . -v
@@ -126,6 +126,84 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(again, {"logs_loaded": 0, "alerts_added": 0, "incidents_created": 0})
         _, health = self.request("/api/health")
         self.assertEqual((health["log_entries"], health["alerts"], health["incidents"]), (34, 8, 5))
+
+    # TC-D18: alerts include the details of their log line
+    def test_alert_has_log_details(self):
+        _, alerts = self.request("/api/alerts")
+        a = [x for x in alerts if x["id"] == "alert_002"][0]
+        self.assertEqual(a["log"]["user"], "jsmith")
+        self.assertEqual(a["log"]["ip"], "192.168.1.45")
+        self.assertIn("Accepted password for jsmith", a["log"]["raw_data"])
+
+    # TC-D19: log explorer pages through all logs, newest first, and marks alert lines
+    def test_logs_paging(self):
+        status, page1 = self.request("/api/logs?limit=10")
+        self.assertEqual(status, 200)
+        self.assertEqual(page1["total"], 34)
+        self.assertEqual(len(page1["items"]), 10)
+        _, page4 = self.request("/api/logs?limit=10&offset=30")
+        self.assertEqual(len(page4["items"]), 4)
+        times = [l["timestamp"] for l in page1["items"]]
+        self.assertEqual(times, sorted(times, reverse=True))
+        _, flagged = self.request("/api/logs?alerts_only=1&limit=50")
+        self.assertEqual(flagged["total"], 8)
+        self.assertTrue(all(l["alerts"] for l in flagged["items"]))
+
+    # TC-D20: log filters (source, user, IP, text, time) and OR matching
+    def test_logs_filters(self):
+        _, r = self.request("/api/logs?source=auth&user=jsmith")
+        self.assertEqual(r["total"], 6)
+        self.assertTrue(all(l["user"] == "jsmith" and l["source"] == "auth" for l in r["items"]))
+        _, r = self.request("/api/logs?q=Accepted%20password")
+        self.assertTrue(r["total"] >= 1 and all("Accepted password" in l["raw_data"] for l in r["items"]))
+        _, r = self.request("/api/logs?start=2026-10-14T14:00:00Z&end=2026-10-14T14:59:59Z")
+        self.assertTrue(all("2026-10-14T14" in l["timestamp"] for l in r["items"]))
+        _, both = self.request("/api/logs?user=svc_backup&ip=10.0.0.87")
+        _, either = self.request("/api/logs?user=svc_backup&ip=10.0.0.87&match=any")
+        self.assertGreater(either["total"], both["total"])
+
+    # TC-D21: bad log query gives a clear error
+    def test_logs_bad_query(self):
+        status, body = self.request("/api/logs?limit=abc")
+        self.assertEqual(status, 400)
+        self.assertIn("limit", body["error"])
+
+    # TC-D22: stats for the overview add up
+    def test_stats(self):
+        status, st = self.request("/api/stats")
+        self.assertEqual(status, 200)
+        self.assertEqual(st["logs_total"], 34)
+        self.assertEqual(sum(st["logs_by_source"].values()), 34)
+        self.assertEqual(sum(st["alerts_by_severity"].values()), 8)
+        self.assertEqual(sum(h["logs"] for h in st["activity_by_hour"]), 34)
+        self.assertEqual(sum(h["alerts"] for h in st["activity_by_hour"]), 8)
+        self.assertEqual(st["first_log"][:10], "2026-10-12")
+
+    # TC-D23: analyst can change incident status; bad status / unknown incident are rejected
+    def test_incident_status(self):
+        _, incidents = self.request("/api/incidents")
+        inc_id = incidents[0]["id"]
+        status, inc = self.request("/api/incidents/%s/status" % inc_id, "POST", {"status": "resolved"})
+        self.assertEqual((status, inc["status"]), (200, "resolved"))
+        _, again = self.request("/api/incidents/" + inc_id)
+        self.assertEqual(again["status"], "resolved")
+        self.assertEqual(self.request("/api/incidents/%s/status" % inc_id, "POST", {"status": "done"})[0], 400)
+        self.assertEqual(self.request("/api/incidents/inc_999/status", "POST", {"status": "open"})[0], 404)
+        self.request("/api/incidents/%s/status" % inc_id, "POST", {"status": "open"})
+
+
+class GenerateOptionTest(unittest.TestCase):
+    # TC-D24: --generate adds the generated logs (with the planted attacks) on top of the samples
+    def test_generate_lines(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "gen.db")
+            summary = setup_data(path, use_llm=False, generate_lines=200)
+            self.assertGreater(summary["logs_loaded"], 34 + 200)
+            self.assertEqual(summary["incidents_created"], 5)
+            self.assertEqual(setup_data(path, use_llm=False, generate_lines=200)["logs_loaded"], 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
