@@ -1,4 +1,4 @@
-"""Tests for the dashboard web app and API (TC-D11 to TC-D24).
+"""Tests for the dashboard web app and API (TC-D11 to TC-D30).
 
 Run from the repo root:
     python -m unittest discover -s dashboard/tests -t . -v
@@ -17,7 +17,8 @@ import urllib.request
 from dashboard.server import make_server, setup_data
 
 
-class ServerTestCase(unittest.TestCase):
+class ServerBase(unittest.TestCase):
+    """Starts the server on a free port with its own temporary database (no tests here)."""
 
     @classmethod
     def setUpClass(cls):
@@ -46,6 +47,9 @@ class ServerTestCase(unittest.TestCase):
         except urllib.error.HTTPError as e:
             status, raw, ctype = e.code, e.read(), e.headers.get("Content-Type", "")
         return status, (json.loads(raw) if "json" in ctype else raw.decode())
+
+
+class ServerTestCase(ServerBase):
 
     # TC-D11: pipeline runs on start and the incidents API returns real data
     def test_incidents_api(self):
@@ -190,6 +194,84 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(self.request("/api/incidents/%s/status" % inc_id, "POST", {"status": "done"})[0], 400)
         self.assertEqual(self.request("/api/incidents/inc_999/status", "POST", {"status": "open"})[0], 404)
         self.request("/api/incidents/%s/status" % inc_id, "POST", {"status": "open"})
+
+
+
+class UploadTest(ServerBase):
+    """Upload page API (TC-D25 to TC-D30). Own server + database."""
+
+    def upload(self, filename, text, source=""):
+        path = "/api/upload?filename=%s%s" % (filename, "&source=" + source if source else "")
+        return self.request(path, "POST", text.encode("utf-8"))
+
+    # TC-D25: a good file is loaded, counted, and its lines can be viewed
+    def test_upload_new_lines(self):
+        text = ("2026-11-05T10:00:00Z auth-server-01 sshd[1]: Failed password for zoe from 10.9.9.9 port 1 ssh2\n"
+                "2026-11-05T10:00:30Z auth-server-01 sshd[2]: Accepted password for zoe from 10.9.9.9 port 2 ssh2\n")
+        status, r = self.upload("auth_new.txt", text)
+        self.assertEqual(status, 200)
+        self.assertEqual((r["source"], r["read"], r["loaded"], r["duplicates"], r["rejected"]),
+                         ("auth", 2, 2, 0, 0))
+        self.assertEqual((r["first_log"], r["last_log"]), ("2026-11-05T10:00:00Z", "2026-11-05T10:00:30Z"))
+        _, logs = self.request("/api/logs?upload=%d" % r["upload_id"])
+        self.assertEqual(logs["total"], 2)
+        self.assertTrue(all(l["user"] == "zoe" for l in logs["items"]))
+        # same file again: all duplicates, nothing new
+        _, again = self.upload("auth_new.txt", text)
+        self.assertEqual((again["loaded"], again["duplicates"]), (0, 2))
+        _, none = self.request("/api/logs?upload=%d" % again["upload_id"])
+        self.assertEqual(none["total"], 0)
+
+    # TC-D26: bad lines are rejected with line number, reason and content
+    def test_upload_rejects(self):
+        text = ("this is not a log line\n"
+                "2026-11-05T11:00:00Z auth-server-01 sshd[3]: Failed password for ann from 10.9.9.8 port 3 ssh2\n")
+        _, r = self.upload("auth_mixed.txt", text)
+        self.assertEqual((r["loaded"], r["rejected"]), (1, 1))
+        self.assertEqual(r["errors"][0]["line_no"], 1)
+        self.assertEqual(r["errors"][0]["line"], "this is not a log line")
+        self.assertTrue(r["errors"][0]["reason"])
+
+    # TC-D27: file type comes from the name, or can be chosen
+    def test_upload_type(self):
+        status, body = self.upload("mylogs.log", "x\n")
+        self.assertEqual(status, 400)
+        self.assertIn("Pick the log type", body["error"])
+        line = '10.0.0.7 - amy [05/Nov/2026:12:00:00 +0000] "GET /help HTTP/1.1" 200 100\n'
+        status, r = self.upload("mylogs.log", line, "application")
+        self.assertEqual((status, r["source"], r["loaded"]), (200, "application", 1))
+        self.assertEqual(self.upload("a.txt", line, "printer")[0], 400)
+
+    # TC-D28: empty and too-big files get a clear error
+    def test_upload_empty_and_too_big(self):
+        status, body = self.upload("auth_empty.txt", "\n\n")
+        self.assertEqual(status, 400)
+        self.assertIn("empty", body["error"])
+        status, body = self.upload("auth_big.txt", "x" * (5 * 1024 * 1024 + 1))
+        self.assertEqual(status, 413)
+
+    # TC-D29: upload history lists every upload, newest first
+    def test_upload_history(self):
+        self.upload("auth_hist.txt", "2026-11-06T09:00:00Z auth-server-01 sshd[9]: Accepted password for bo from 10.9.9.7 port 9 ssh2\n")
+        status, hist = self.request("/api/uploads")
+        self.assertEqual(status, 200)
+        self.assertEqual(hist[0]["filename"], "auth_hist.txt")
+        self.assertEqual(hist[0]["loaded"], 1)
+        ids = [h["id"] for h in hist]
+        self.assertEqual(ids, sorted(ids, reverse=True))
+
+    # TC-D30: example files download with 2 broken lines that get rejected
+    def test_sample_files(self):
+        for kind in ("auth", "network", "system", "application"):
+            req = urllib.request.urlopen(self.base + "/samples/" + kind)
+            self.assertIn("attachment", req.headers["Content-Disposition"])
+            text = req.read().decode()
+            name = req.headers["Content-Disposition"].split('"')[1]
+            _, r = self.upload(name, text)
+            self.assertEqual(r["source"], kind)
+            self.assertEqual(r["rejected"], 2)
+            self.assertGreater(r["loaded"] + r["duplicates"], 20)
+        self.assertEqual(self.request("/samples/printer")[0], 404)
 
 
 class GenerateOptionTest(unittest.TestCase):

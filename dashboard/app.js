@@ -1,6 +1,6 @@
 // Team Nova dashboard. Gets all data from the backend API (dashboard/server.py).
 // Start it with:  python -m dashboard.server   then open http://localhost:8000
-// Pages: #/overview, #/incidents/<id>, #/alerts, #/logs?ip=...&user=...
+// Pages: #/overview, #/incidents/<id>, #/alerts, #/logs?ip=...&user=..., #/upload
 
 const state = { alerts: [], incidents: [], stats: null, openAlert: null, openLog: null, logs: null };
 const SEVERITIES = ["critical", "high", "medium", "low"];
@@ -114,7 +114,7 @@ function route() {
   const hash = location.hash || "#/overview";
   const [path, query] = hash.slice(2).split("?");
   const [page, id] = path.split("/");
-  const name = ["overview", "incidents", "alerts", "logs"].includes(page) ? page : "overview";
+  const name = ["overview", "incidents", "alerts", "logs", "upload"].includes(page) ? page : "overview";
   document.querySelectorAll(".page").forEach(p => (p.hidden = p.id !== "page-" + name));
   document.querySelectorAll("#tabs a").forEach(a => a.classList.toggle("active", a.dataset.page === name));
   if (!state.stats) return;
@@ -122,6 +122,7 @@ function route() {
   if (name === "incidents") renderIncidents(id);
   if (name === "alerts") renderAlerts();
   if (name === "logs") loadLogs(new URLSearchParams(query || ""));
+  if (name === "upload") loadUploadHistory();
 }
 window.addEventListener("hashchange", () => { tip.hidden = true; route(); });
 document.addEventListener("mouseleave", () => (tip.hidden = true));
@@ -440,7 +441,7 @@ document.getElementById("alert-search").addEventListener("input", renderAlerts);
 // ---------- logs ----------
 
 const logForm = document.getElementById("log-filters");
-const FILTER_KEYS = ["q", "source", "event_type", "user", "ip", "host", "start", "end", "alerts_only", "match"];
+const FILTER_KEYS = ["q", "source", "event_type", "user", "ip", "host", "start", "end", "alerts_only", "match", "upload"];
 
 async function loadLogs(params) {
   // put the filters from the link into the form
@@ -466,7 +467,7 @@ async function loadLogs(params) {
   document.getElementById("log-prev").disabled = offset === 0;
   document.getElementById("log-next").disabled = offset + items.length >= total;
 
-  const chipNames = { q: "Text", source: "Source", event_type: "Event", user: "User", ip: "IP", host: "Host", start: "From", end: "To", alerts_only: "Only alerts", match: "Match" };
+  const chipNames = { q: "Text", source: "Source", event_type: "Event", user: "User", ip: "IP", host: "Host", start: "From", end: "To", alerts_only: "Only alerts", match: "Match", upload: "Upload #" };
   document.getElementById("log-active-filters").innerHTML = FILTER_KEYS.filter(k => params.get(k)).map(k => {
     let v = params.get(k);
     if (k === "event_type") v = eventLabel(v);
@@ -506,7 +507,7 @@ logForm.addEventListener("submit", e => {
   const old = currentLogParams();
   const params = new URLSearchParams();
   for (const [k, v] of new FormData(logForm)) if (v.trim()) params.set(k, v.trim());
-  ["host", "start", "end", "match"].forEach(k => old.get(k) && params.set(k, old.get(k))); // keep filters not in the form
+  ["host", "start", "end", "match", "upload"].forEach(k => old.get(k) && params.set(k, old.get(k))); // keep filters not in the form
   goLogs(params);
 });
 document.getElementById("log-clear").addEventListener("click", () => { state.openLog = null; location.hash = "#/logs"; });
@@ -530,6 +531,142 @@ document.getElementById("logs-body").addEventListener("click", e => {
   if (!row || e.target.closest("a,button")) return;
   state.openLog = state.openLog === row.dataset.log ? null : row.dataset.log;
   loadLogs(currentLogParams());
+});
+
+// ---------- upload ----------
+
+const SOURCE_FROM_NAME = [["auth", ".txt", "auth"], ["network", ".csv", "network"],
+                          ["system", ".jsonl", "system"], ["app", ".txt", "application"]];
+const MAX_UPLOAD = 5 * 1024 * 1024;
+let queue = []; // [{file, source, state, result, error}]
+
+function guessSource(name) {
+  const lower = name.toLowerCase();
+  const hit = SOURCE_FROM_NAME.find(([prefix, ext]) => lower.startsWith(prefix) && lower.endsWith(ext));
+  return hit ? hit[2] : "";
+}
+
+function addFiles(files) {
+  for (const file of files) {
+    if (queue.some(q => q.file.name === file.name && q.state === "waiting")) continue;
+    const item = { file, source: guessSource(file.name), state: "waiting" };
+    if (file.size > MAX_UPLOAD) { item.state = "error"; item.error = "Too big (max 5 MB)"; }
+    queue.push(item);
+  }
+  renderQueue();
+}
+
+function renderQueue() {
+  const box = document.getElementById("upload-queue");
+  box.innerHTML = queue.map((q, i) => {
+    const kb = Math.max(1, Math.round(q.file.size / 1024));
+    const picker = `<select data-q="${i}" ${q.state !== "waiting" ? "disabled" : ""} aria-label="Log type for ${esc(q.file.name)}">
+        <option value="" ${!q.source ? "selected" : ""}>Pick log type…</option>
+        ${Object.entries(SOURCE_LABEL).map(([v, l]) => `<option value="${v}" ${q.source === v ? "selected" : ""}>${l}</option>`).join("")}
+      </select>`;
+    const stateText = {
+      waiting: q.source ? `<span class="muted">Ready</span>` : `<span class="red">Pick a type</span>`,
+      uploading: `<span class="muted">Uploading…</span>`,
+      done: `<span class="ok-text">Done</span>`,
+      error: `<span class="red">${esc(q.error)}</span>`
+    }[q.state];
+    return `<div class="queue-row"><span class="mono grow">${esc(q.file.name)} <span class="muted">${kb} KB</span></span>${picker}${stateText}
+      ${q.state === "waiting" ? `<button type="button" class="btn tiny ghost" data-remove-q="${i}" aria-label="Remove">✕</button>` : ""}</div>`;
+  }).join("");
+  const ready = queue.filter(q => q.state === "waiting");
+  document.getElementById("upload-start").disabled = !ready.length || ready.some(q => !q.source);
+  document.getElementById("upload-clear").hidden = !queue.length;
+}
+
+async function startUpload() {
+  const results = document.getElementById("upload-results");
+  for (const q of queue.filter(x => x.state === "waiting")) {
+    q.state = "uploading"; renderQueue();
+    try {
+      const res = await fetch(`/api/upload?filename=${encodeURIComponent(q.file.name)}&source=${q.source}`, {
+        method: "POST", headers: { "Content-Type": "text/plain" }, body: await q.file.text() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Upload failed (" + res.status + ")");
+      q.state = "done"; q.result = data;
+      results.insertAdjacentHTML("afterbegin", uploadResult(data));
+    } catch (err) {
+      q.state = "error"; q.error = err.message;
+      results.insertAdjacentHTML("afterbegin", `<div class="card upload-result bad"><b>${esc(q.file.name)}</b> was not loaded: ${esc(err.message)}</div>`);
+    }
+    renderQueue();
+  }
+  await loadData(); // refresh counts, charts, tabs
+}
+
+function uploadResult(r) {
+  const verdict = r.loaded ? "ok" : (r.rejected ? "bad" : "same");
+  const headline = r.loaded
+    ? `${n(r.loaded)} new log line${r.loaded === 1 ? "" : "s"} loaded`
+    : (r.duplicates ? "No new lines – everything in this file was already loaded" : "Nothing could be loaded");
+  const errors = r.errors.length ? `
+      <details ${r.loaded ? "" : "open"}><summary>${n(r.rejected)} line${r.rejected === 1 ? " was" : "s were"} rejected – see why</summary>
+        <table class="compact"><thead><tr><th>Line</th><th>Problem</th><th>Content</th></tr></thead><tbody>
+        ${r.errors.map(e => `<tr><td class="r">${e.line_no ?? "-"}</td><td>${esc(e.reason)}</td><td class="mono clip">${esc(e.line)}</td></tr>`).join("")}
+        </tbody></table>
+        ${r.more_errors ? `<p class="muted">…and ${n(r.more_errors)} more.</p>` : ""}
+      </details>` : "";
+  const incidents = r.incidents_created.length
+    ? `<p><b>${r.incidents_created.length} new incident${r.incidents_created.length > 1 ? "s" : ""}:</b> ${r.incidents_created.map(i =>
+        `<a href="#/incidents/${esc(i.id)}">${badge(i.severity)} ${esc(i.title)}</a>`).join(", ")}</p>`
+    : !r.loaded ? "" : (r.detection_connected ? `<p class="muted">No new alerts from these lines.</p>`
+      : `<p class="note">Detection isn't connected yet, so new lines don't create alerts on their own. They're searchable in the log explorer now, and they'll be checked once the detection engine is merged.</p>`);
+  return `<div class="card upload-result ${verdict}">
+      <div class="row-between"><div><b class="mono">${esc(r.file)}</b> <span class="muted">· ${esc(SOURCE_LABEL[r.source] || r.source)} · upload #${r.upload_id}</span></div>
+      ${r.loaded ? `<a class="btn" href="#/logs?upload=${r.upload_id}">View these ${n(r.loaded)} lines &rarr;</a>` : ""}</div>
+      <h3>${headline}</h3>
+      <div class="result-nums">
+        <div><b>${n(r.read)}</b><span>lines read</span></div>
+        <div><b class="ok-text">${n(r.loaded)}</b><span>loaded</span></div>
+        <div><b>${n(r.duplicates)}</b><span>already in database</span></div>
+        <div><b class="${r.rejected ? "red" : ""}">${n(r.rejected)}</b><span>rejected</span></div>
+        <div><b>${r.first_log ? fmtTime(r.first_log, false) + " – " + fmtTime(r.last_log, false) : "-"}</b><span>time range of new lines (UTC)</span></div>
+      </div>
+      ${errors}
+      ${incidents}
+    </div>`;
+}
+
+async function loadUploadHistory() {
+  const body = document.getElementById("upload-history");
+  let rows;
+  try { rows = await api("/api/uploads"); } catch (err) {
+    body.innerHTML = `<tr><td colspan="9" class="empty">Could not load history: ${esc(err.message)}</td></tr>`; return;
+  }
+  body.innerHTML = rows.map(u => `
+    <tr>
+      <td class="nowrap">${fmtTime(u.uploaded_at)}</td>
+      <td class="mono">${esc(u.filename)}</td>
+      <td>${esc(u.source)}</td>
+      <td class="r">${n(u.read)}</td>
+      <td class="r ok-text">${n(u.loaded)}</td>
+      <td class="r">${n(u.duplicates)}</td>
+      <td class="r ${u.rejected ? "red" : ""}">${n(u.rejected)}</td>
+      <td class="nowrap">${u.first_log ? fmtTime(u.first_log, false) + " – " + fmtTime(u.last_log, false) : "-"}</td>
+      <td>${u.loaded ? `<a href="#/logs?upload=${u.id}">View lines</a>` : ""}</td>
+    </tr>`).join("") || `<tr><td colspan="9" class="empty">No uploads yet. The data you see was loaded when the server started.</td></tr>`;
+}
+
+const drop = document.getElementById("dropzone");
+document.getElementById("file-input").addEventListener("change", e => { addFiles(e.target.files); e.target.value = ""; });
+["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => addFiles(e.dataTransfer.files));
+document.getElementById("upload-queue").addEventListener("change", e => {
+  const i = e.target.dataset.q;
+  if (i !== undefined) { queue[i].source = e.target.value; renderQueue(); }
+});
+document.getElementById("upload-queue").addEventListener("click", e => {
+  const i = e.target.dataset.removeQ;
+  if (i !== undefined) { queue.splice(+i, 1); renderQueue(); }
+});
+document.getElementById("upload-start").addEventListener("click", startUpload);
+document.getElementById("upload-clear").addEventListener("click", () => {
+  queue = []; renderQueue(); document.getElementById("upload-results").innerHTML = "";
 });
 
 document.getElementById("refresh").addEventListener("click", loadData);

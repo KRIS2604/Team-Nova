@@ -20,6 +20,7 @@
       <a href="#/incidents" data-page="incidents">Incidents <span class="count-pill" id="tab-incidents"></span></a>
       <a href="#/alerts" data-page="alerts">Alerts <span class="count-pill" id="tab-alerts"></span></a>
       <a href="#/logs" data-page="logs">Logs</a>
+      <a href="#/upload" data-page="upload">Upload logs</a>
     </nav>
   </header>
 
@@ -163,6 +164,48 @@
               <tr><th>Time (UTC)</th><th>Source</th><th>Event</th><th>User</th><th>IP</th><th>Host</th><th>Alert</th></tr>
             </thead>
             <tbody id="logs-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+    <!-- UPLOAD -->
+    <section id="page-upload" class="page" hidden>
+      <div class="grid-2">
+        <div class="card">
+          <h2>Upload log files</h2>
+          <p class="hint">Add new logs to the system. Each file goes through the same ingestion as the rest of the data: every line is checked, bad lines are rejected with a reason, and lines already in the database are skipped.</p>
+          <label id="dropzone" class="dropzone" for="file-input">
+            <input type="file" id="file-input" multiple accept=".txt,.csv,.jsonl,.log">
+            <b>Drop log files here</b>
+            <span>or click to choose files (max 5 MB each)</span>
+          </label>
+          <div id="upload-queue"></div>
+          <div class="upload-actions">
+            <button type="button" class="btn on" id="upload-start" disabled>Upload</button>
+            <button type="button" class="btn ghost" id="upload-clear" hidden>Clear list</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Supported log types</h2>
+          <p class="hint">The type is picked from the file name. If your file is named differently, choose the type next to it.</p>
+          <table class="compact formats">
+            <tbody>
+              <tr><td><b>Auth</b><br><span class="mono muted">auth*.txt</span></td><td>SSH logins<div class="mono example">2026-10-14T14:03:12Z auth-server-01 sshd[1023]: Failed password for jsmith from 192.168.1.45 port 52211 ssh2</div></td><td><a href="/samples/auth">Example</a></td></tr>
+              <tr><td><b>Network</b><br><span class="mono muted">network*.csv</span></td><td>Firewall CSV<div class="mono example">timestamp,host,src_ip,dst_ip,dst_port,protocol,action,bytes</div></td><td><a href="/samples/network">Example</a></td></tr>
+              <tr><td><b>System</b><br><span class="mono muted">system*.jsonl</span></td><td>Server events, one JSON per line<div class="mono example">{"timestamp": ..., "host": ..., "event": "process_start", "user": ...}</div></td><td><a href="/samples/system">Example</a></td></tr>
+              <tr><td><b>Application</b><br><span class="mono muted">app*.txt</span></td><td>Web access log<div class="mono example">10.0.0.33 - tnguyen [12/Oct/2026:09:14:10 +0000] "GET /admin HTTP/1.1" 403 512</div></td><td><a href="/samples/application">Example</a></td></tr>
+            </tbody>
+          </table>
+          <p class="muted">Example files are freshly generated each time and include 2 broken lines on purpose, so you can see how bad lines are reported.</p>
+        </div>
+      </div>
+      <div id="upload-results"></div>
+      <div class="card">
+        <h2>Upload history</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Uploaded (UTC)</th><th>File</th><th>Type</th><th class="r">Lines</th><th class="r">Loaded</th><th class="r">Duplicates</th><th class="r">Rejected</th><th>Log times</th><th></th></tr></thead>
+            <tbody id="upload-history"></tbody>
           </table>
         </div>
       </div>
