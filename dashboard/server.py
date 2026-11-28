@@ -12,13 +12,18 @@ Then it serves the dashboard and these endpoints:
     GET  /api/alerts                      all alerts, newest first
     GET  /api/incidents                   all incidents with report + timeline
     GET  /api/incidents/<id>              one incident
+    GET  /api/logs                        log lines, filtered + paged (see list_logs)
+    GET  /api/stats                       counts for the overview charts
     POST /api/alerts/<id>/feedback        {"is_false_positive": true | false | null}
+    POST /api/incidents/<id>/status       {"status": "open" | "investigating" | "resolved"}
 
 Options:
     --port 8000       (or the PORT environment variable, used by hosting sites)
     --host 127.0.0.1  (use 0.0.0.0 when deployed)
     --db teamnova.db
     --logs ingestion/sample_logs
+    --generate 2000   also load this many generated log lines (seed 42, with the
+                      planted attacks) so the log pages have realistic volume
     --fresh           delete the database and rebuild it from the logs
 Standard Python only, no installs.
 """
@@ -29,10 +34,13 @@ import mimetypes
 import os
 import re
 import sys
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 
 from ingestion import db
 from ingestion.ingest import ingest_path
+from ingestion.generate_logs import generate
 from agent.alerts import load_mock_alerts
 from agent.investigate import investigate, get_incidents
 
@@ -45,7 +53,7 @@ STATIC_FILES = {"/": "index.html", "/index.html": "index.html",
 
 # ---------- pipeline ----------
 
-def setup_data(db_path, logs=DEFAULT_LOGS, fresh=False, use_llm=None):
+def setup_data(db_path, logs=DEFAULT_LOGS, fresh=False, use_llm=None, generate_lines=0):
     """Run ingestion -> alerts -> agent so the dashboard has real data.
 
     Safe to run again: duplicate log lines and alerts are skipped, and only
@@ -59,6 +67,10 @@ def setup_data(db_path, logs=DEFAULT_LOGS, fresh=False, use_llm=None):
     conn = db.connect(db_path)
     try:
         results = ingest_path(conn, logs)
+        if generate_lines > 0:
+            with tempfile.TemporaryDirectory() as tmp:
+                generate(tmp, lines=generate_lines, seed=42)
+                results += ingest_path(conn, tmp)
         loaded = sum(r["loaded"] for r in results)
         alerts_added, _ = load_mock_alerts(conn)
         created = investigate(conn, use_llm=use_llm)
@@ -81,11 +93,18 @@ def _alert_dict(row):
         "severity": row["severity"],
         "reason": row["reason"],
         "is_false_positive": None if fp is None else bool(fp),
+        "log": {
+            "event_type": row["event_type"],
+            "user": row["username"],
+            "ip": row["ip"],
+            "host": row["host"],
+            "raw_data": row["raw_data"],
+        },
     }
 
 
-ALERT_SQL = """SELECT a.*, l.source FROM alerts a
-               JOIN log_entries l ON l.id = a.log_entry_id"""
+ALERT_SQL = """SELECT a.*, l.source, l.event_type, l.username, l.ip, l.host, l.raw_data
+               FROM alerts a JOIN log_entries l ON l.id = a.log_entry_id"""
 
 
 def list_alerts(conn):
@@ -104,6 +123,115 @@ def set_feedback(conn, alert_id, is_false_positive):
     cur = conn.execute("UPDATE alerts SET is_false_positive = ? WHERE id = ?", (value, alert_id))
     conn.commit()
     return get_alert(conn, alert_id) if cur.rowcount else None
+
+
+STATUSES = ("open", "investigating", "resolved")
+
+
+def set_incident_status(conn, incident_id, status):
+    """Analyst moves an incident along: open -> investigating -> resolved."""
+    cur = conn.execute("UPDATE incidents SET status = ? WHERE id = ?", (status, incident_id))
+    conn.commit()
+    if not cur.rowcount:
+        return None
+    return [i for i in get_incidents(conn, with_timeline=True) if i["id"] == incident_id][0]
+
+
+SOURCES = ("auth", "network", "system", "application")
+
+
+def list_logs(conn, params):
+    """Log lines for the log explorer. Filters (all optional):
+    source, event_type, user, ip, host (comma-separated lists allowed),
+    match=any (user/ip/host filters are joined with OR instead of AND),
+    q (text anywhere in the line), start / end (UTC timestamps),
+    alerts_only=1, limit (max 200), offset.
+    Returns {"total": n, "items": [...]} newest first."""
+    where, args = [], []
+    one = lambda k: (params.get(k) or [""])[0].strip()
+    if one("source"):
+        where.append("l.source = ?"); args.append(one("source"))
+    if one("event_type"):
+        where.append("l.event_type = ?"); args.append(one("event_type"))
+    who, who_args = [], []
+    for key, col in (("user", "l.username"), ("ip", "l.ip"), ("host", "l.host")):
+        values = [v for v in one(key).split(",") if v]
+        if values:
+            who.append("%s IN (%s)" % (col, ",".join("?" * len(values)))); who_args += values
+    if who:
+        joiner = " OR " if one("match") == "any" else " AND "
+        where.append("(" + joiner.join(who) + ")"); args += who_args
+    if one("q"):
+        where.append("(l.raw_data LIKE ? OR l.event_type LIKE ?)")
+        args += ["%" + one("q") + "%"] * 2
+    if one("start"):
+        where.append("l.timestamp >= ?"); args.append(one("start"))
+    if one("end"):
+        where.append("l.timestamp <= ?"); args.append(one("end"))
+    if one("alerts_only") in ("1", "true"):
+        where.append("EXISTS (SELECT 1 FROM alerts a WHERE a.log_entry_id = l.id)")
+    sql_where = (" WHERE " + " AND ".join(where)) if where else ""
+    try:
+        limit = max(1, min(200, int(one("limit") or 50)))
+        offset = max(0, int(one("offset") or 0))
+    except ValueError:
+        raise ValueError("limit and offset must be numbers")
+
+    total = conn.execute("SELECT COUNT(*) FROM log_entries l" + sql_where, args).fetchone()[0]
+    rows = conn.execute("SELECT l.* FROM log_entries l" + sql_where +
+                        " ORDER BY l.timestamp DESC, l.id DESC LIMIT ? OFFSET ?",
+                        args + [limit, offset]).fetchall()
+    ids = [r["id"] for r in rows]
+    alerts = {}
+    if ids:
+        for a in conn.execute("SELECT id, log_entry_id, severity, incident_id FROM alerts "
+                              "WHERE log_entry_id IN (%s)" % ",".join("?" * len(ids)), ids):
+            alerts.setdefault(a["log_entry_id"], []).append(
+                {"id": a["id"], "severity": a["severity"], "incident_id": a["incident_id"]})
+    items = [{
+        "id": r["id"], "timestamp": r["timestamp"], "source": r["source"],
+        "event_type": r["event_type"], "user": r["username"], "ip": r["ip"],
+        "host": r["host"], "raw_data": r["raw_data"], "ingested_at": r["ingested_at"],
+        "alerts": alerts.get(r["id"], []),
+    } for r in rows]
+    return {"total": total, "limit": limit, "offset": offset, "items": items}
+
+
+def stats(conn):
+    """Numbers for the overview page."""
+    q = lambda sql: conn.execute(sql).fetchall()
+    first_last = conn.execute("SELECT MIN(timestamp), MAX(timestamp) FROM log_entries").fetchone()
+    top = lambda col, extra: [dict(r) for r in q(
+        "SELECT %s AS value, COUNT(*) AS count, "
+        "SUM(CASE WHEN event_type IN (%s) THEN 1 ELSE 0 END) AS bad "
+        "FROM log_entries WHERE %s IS NOT NULL AND %s != '' "
+        "GROUP BY %s ORDER BY bad DESC, count DESC LIMIT 6" % (col, extra, col, col, col))]
+    bad_events = "'login_failed','connection_blocked','http_401','http_403','http_404','http_500'"
+    # activity per hour that has logs, e.g. "2026-10-14T14" (hours with no logs are left out)
+    by_hour = {}
+    for r in q("SELECT substr(timestamp, 1, 13) AS h, COUNT(*) AS n FROM log_entries GROUP BY h"):
+        by_hour[r["h"]] = {"hour": r["h"] + ":00Z", "logs": r["n"], "alerts": 0}
+    for r in q("SELECT substr(timestamp, 1, 13) AS h, COUNT(*) AS n FROM alerts GROUP BY h"):
+        by_hour.setdefault(r["h"], {"hour": r["h"] + ":00Z", "logs": 0, "alerts": 0})["alerts"] = r["n"]
+    reviewed = conn.execute("SELECT COUNT(*) FROM alerts WHERE is_false_positive IS NOT NULL").fetchone()[0]
+    return {
+        "logs_total": conn.execute("SELECT COUNT(*) FROM log_entries").fetchone()[0],
+        "first_log": first_last[0],
+        "last_log": first_last[1],
+        "logs_by_source": {s: 0 for s in SOURCES} | {r[0]: r[1] for r in q(
+            "SELECT source, COUNT(*) FROM log_entries GROUP BY source")},
+        "events_by_type": [dict(r) for r in q(
+            "SELECT event_type, COUNT(*) AS count FROM log_entries GROUP BY event_type "
+            "ORDER BY count DESC")],
+        "alerts_by_severity": {s: 0 for s in ("critical", "high", "medium", "low")} | {r[0]: r[1] for r in q(
+            "SELECT severity, COUNT(*) FROM alerts GROUP BY severity")},
+        "incidents_by_status": {s: 0 for s in STATUSES} | {r[0]: r[1] for r in q(
+            "SELECT status, COUNT(*) FROM incidents GROUP BY status")},
+        "alerts_reviewed": reviewed,
+        "activity_by_hour": [by_hour[h] for h in sorted(by_hour)],
+        "top_ips": top("ip", bad_events),
+        "top_users": top("username", bad_events),
+    }
 
 
 def health(conn):
@@ -136,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, {"error": message})
 
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
         if path in STATIC_FILES:
             name = STATIC_FILES[path]
             with open(os.path.join(DASHBOARD_DIR, name), "rb") as f:
@@ -153,6 +281,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, list_alerts(conn))
             if path == "/api/incidents":
                 return self._send(200, get_incidents(conn, with_timeline=True))
+            if path == "/api/logs":
+                try:
+                    return self._send(200, list_logs(conn, parse_qs(query)))
+                except ValueError as e:
+                    return self._error(400, str(e))
+            if path == "/api/stats":
+                return self._send(200, stats(conn))
             m = re.fullmatch(r"/api/incidents/([\w-]+)", path)
             if m:
                 inc = [i for i in get_incidents(conn, with_timeline=True) if i["id"] == m.group(1)]
@@ -165,14 +300,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        m = re.fullmatch(r"/api/alerts/([\w-]+)/feedback", path)
-        if not m:
+        feedback = re.fullmatch(r"/api/alerts/([\w-]+)/feedback", path)
+        status = re.fullmatch(r"/api/incidents/([\w-]+)/status", path)
+        if not (feedback or status):
             return self._error(404, "Unknown API endpoint")
         try:
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, json.JSONDecodeError):
             return self._error(400, "Body must be JSON")
+        if status:
+            return self._post_status(status.group(1), body)
+        m = feedback
         if not isinstance(body, dict) or "is_false_positive" not in body \
                 or body["is_false_positive"] not in (True, False, None):
             return self._error(400, 'Send {"is_false_positive": true, false or null}')
@@ -187,6 +326,19 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, alert)
 
 
+    def _post_status(self, incident_id, body):
+        if not isinstance(body, dict) or body.get("status") not in STATUSES:
+            return self._error(400, 'Send {"status": "open", "investigating" or "resolved"}')
+        conn = db.connect(self.db_path)
+        try:
+            inc = set_incident_status(conn, incident_id, body["status"])
+        finally:
+            conn.close()
+        if inc is None:
+            return self._error(404, "No incident called %s" % incident_id)
+        return self._send(200, inc)
+
+
 def make_server(db_path, host="127.0.0.1", port=8000, quiet=False):
     handler = type("TeamNovaHandler", (Handler,), {"db_path": db_path, "quiet": quiet})
     return ThreadingHTTPServer((host, port), handler)
@@ -198,13 +350,18 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)))
     p.add_argument("--db", default=db.DEFAULT_DB, help="database file (default teamnova.db)")
     p.add_argument("--logs", default=DEFAULT_LOGS, help="log file or folder to load on start")
+    p.add_argument("--generate", type=int, default=0, metavar="N",
+                   help="also load N generated log lines with planted attacks (seed 42)")
     p.add_argument("--fresh", action="store_true", help="delete the database and rebuild it")
     args = p.parse_args(argv)
 
     if not os.path.exists(args.logs):
         print("Error: '%s' not found" % args.logs)
         return 1
-    s = setup_data(args.db, args.logs, fresh=args.fresh)
+    if args.generate < 0:
+        print("Error: --generate must be 0 or more")
+        return 1
+    s = setup_data(args.db, args.logs, fresh=args.fresh, generate_lines=args.generate)
     print("Data ready: %(logs_loaded)d new log lines, %(alerts_added)d new alerts, "
           "%(incidents_created)d new incidents" % s)
 

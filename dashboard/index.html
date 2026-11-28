@@ -3,47 +3,173 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Team Nova - Analyst Dashboard</title>
+  <title>Team Nova Analyst Dashboard</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header>
-    <h1>Team Nova Analyst Dashboard</h1>
-    <p>Security alerts and incidents from the Team Nova pipeline</p>
+    <div class="header-top">
+      <div>
+        <h1>Team Nova Analyst Dashboard</h1>
+        <p id="data-range">Security alerts and incidents from the Team Nova pipeline</p>
+      </div>
+      <button id="refresh" type="button" class="btn light">Refresh data</button>
+    </div>
+    <nav id="tabs">
+      <a href="#/overview" data-page="overview">Overview</a>
+      <a href="#/incidents" data-page="incidents">Incidents <span class="count-pill" id="tab-incidents"></span></a>
+      <a href="#/alerts" data-page="alerts">Alerts <span class="count-pill" id="tab-alerts"></span></a>
+      <a href="#/logs" data-page="logs">Logs</a>
+    </nav>
   </header>
 
   <main>
     <div id="message" class="message" hidden></div>
-    <section class="stats" id="stats"></section>
 
-    <section class="panel">
-      <div class="panel-head">
-        <h2>Alerts</h2>
-        <div>
-        <button id="refresh" type="button">Refresh</button>
-        <select id="severity-filter">
-          <option value="all">All severities</option>
-          <option value="critical">Critical</option>
-          <option value="high">High</option>
-          <option value="medium">Medium</option>
-          <option value="low">Low</option>
-        </select>
+    <!-- OVERVIEW -->
+    <section id="page-overview" class="page">
+      <div class="stats" id="stats"></div>
+
+      <div class="pipeline" id="pipeline"></div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Needs attention</h2>
+          <p class="hint">Open incidents, most serious first. Click one to investigate.</p>
+          <div id="attention"></div>
+        </div>
+        <div class="card">
+          <h2>Alerts by severity</h2>
+          <p class="hint">How serious the alerts are. Click a bar to see those alerts.</p>
+          <div id="chart-severity"></div>
         </div>
       </div>
-      <table>
-        <thead>
-          <tr><th>Time</th><th>Source</th><th>Severity</th><th>Reason</th><th>Incident</th><th>Review</th></tr>
-        </thead>
-        <tbody id="alerts-body"></tbody>
-      </table>
+
+      <div class="card">
+        <h2>Log activity per hour</h2>
+        <p class="hint">Log lines received in each hour (UTC). Red dots mark hours with alerts. Hours with no logs are skipped.</p>
+        <div id="chart-activity" class="chart-scroll"></div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <h2>Logs by source</h2>
+          <div id="chart-sources"></div>
+        </div>
+        <div class="card">
+          <h2>Most active IPs</h2>
+          <p class="hint">"Failed / blocked" counts failed logins, blocked connections and web errors.</p>
+          <div id="top-ips"></div>
+        </div>
+        <div class="card">
+          <h2>Most active users</h2>
+          <p class="hint">Click a row to see that user's logs.</p>
+          <div id="top-users"></div>
+        </div>
+      </div>
     </section>
 
-    <section class="panel">
-      <h2>Incidents</h2>
-      <div id="incidents-list"></div>
+    <!-- INCIDENTS -->
+    <section id="page-incidents" class="page" hidden>
+      <div class="split">
+        <div class="card list-panel">
+          <div class="panel-head">
+            <h2>Incidents</h2>
+            <select id="incident-status-filter" aria-label="Filter incidents by status">
+              <option value="all">All statuses</option>
+              <option value="open">Open</option>
+              <option value="investigating">Investigating</option>
+              <option value="resolved">Resolved</option>
+            </select>
+          </div>
+          <div id="incident-list"></div>
+        </div>
+        <div class="card detail-panel" id="incident-detail">
+          <p class="empty">Pick an incident on the left to see the full investigation.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ALERTS -->
+    <section id="page-alerts" class="page" hidden>
+      <div class="card">
+        <div class="panel-head">
+          <div>
+            <h2>Alerts</h2>
+            <p class="hint">Each alert points at one log line. Click a row to see the log details. Mark alerts as false positive or confirm them as real.</p>
+          </div>
+        </div>
+        <div class="filters">
+          <input id="alert-search" type="search" placeholder="Search reason, user, IP..." aria-label="Search alerts">
+          <select id="severity-filter" aria-label="Filter by severity">
+            <option value="all">All severities</option>
+            <option value="critical">Critical</option>
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+          <select id="review-filter" aria-label="Filter by review">
+            <option value="all">Any review status</option>
+            <option value="none">Needs review</option>
+            <option value="confirmed">Confirmed real</option>
+            <option value="fp">False positive</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Time (UTC)</th><th>Severity</th><th>Reason</th><th>Source</th><th>Incident</th><th>Review</th></tr>
+            </thead>
+            <tbody id="alerts-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- LOGS -->
+    <section id="page-logs" class="page" hidden>
+      <div class="card">
+        <h2>Log explorer</h2>
+        <p class="hint">Every log line the system has ingested. Filter, search, and click a row to see the original line.</p>
+        <form class="filters" id="log-filters">
+          <input name="q" type="search" placeholder="Search text in the log line..." aria-label="Search logs">
+          <select name="source" aria-label="Source">
+            <option value="">All sources</option>
+            <option value="auth">Auth (logins)</option>
+            <option value="network">Network (firewall)</option>
+            <option value="system">System (servers)</option>
+            <option value="application">Application (web)</option>
+          </select>
+          <select name="event_type" id="event-type-select" aria-label="Event type">
+            <option value="">All events</option>
+          </select>
+          <input name="user" placeholder="User" aria-label="User">
+          <input name="ip" placeholder="IP address" aria-label="IP address">
+          <label class="check"><input type="checkbox" name="alerts_only" value="1"> Only lines with alerts</label>
+          <button type="submit" class="btn">Search</button>
+          <button type="button" class="btn ghost" id="log-clear">Clear</button>
+        </form>
+        <div id="log-active-filters" class="chips"></div>
+        <div class="panel-head">
+          <p id="log-count" class="hint"></p>
+          <div class="pager">
+            <button type="button" class="btn ghost" id="log-prev">&larr; Newer</button>
+            <button type="button" class="btn ghost" id="log-next">Older &rarr;</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Time (UTC)</th><th>Source</th><th>Event</th><th>User</th><th>IP</th><th>Host</th><th>Alert</th></tr>
+            </thead>
+            <tbody id="logs-body"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
   </main>
 
+  <div id="tooltip" class="tooltip" hidden></div>
   <script src="app.js"></script>
 </body>
 </html>
