@@ -60,9 +60,9 @@ class ServerTestCase(ServerBase):
         for inc in incidents:
             for key in ("id", "title", "status", "severity", "created_at", "alert_ids", "report", "timeline"):
                 self.assertIn(key, inc)
-        brute = [i for i in incidents if "brute-force" in i["title"]][0]
-        self.assertEqual(brute["severity"], "critical")
-        self.assertEqual(brute["alert_ids"], ["alert_001", "alert_002"])
+        jsmith = [i for i in incidents if "jsmith" in i["title"]][0]
+        self.assertEqual(jsmith["severity"], "low")  # agent judges it a forgotten password
+        self.assertEqual(jsmith["alert_ids"], ["alert_001", "alert_002"])
 
     # TC-D12: alerts API uses the shared format and links to incidents and logs
     def test_alerts_api(self):
@@ -108,7 +108,7 @@ class ServerTestCase(ServerBase):
     # TC-D15: one incident with its timeline (R6)
     def test_single_incident_timeline(self):
         _, incidents = self.request("/api/incidents")
-        brute_id = [i for i in incidents if "brute-force" in i["title"]][0]["id"]
+        brute_id = [i for i in incidents if "jsmith" in i["title"]][0]["id"]
         status, inc = self.request("/api/incidents/" + brute_id)
         self.assertEqual(status, 200)
         flagged = [s for s in inc["timeline"] if s["alert"]]

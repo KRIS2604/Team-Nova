@@ -37,7 +37,9 @@ def investigate(conn, use_llm=True, llm=None):
         report = write_report(group, context, use_llm=use_llm, llm=llm)
         inc_id = _next_incident_id(conn)
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        severity = highest_severity(group)
+        # login incidents: the agent judges the risk itself (see assess_logins);
+        # everything else: the most serious alert in the group
+        severity = report.get("severity") or highest_severity(group)
         conn.execute(
             """INSERT INTO incidents (id, title, status, severity, created_at,
                    report_summary, report_affected_systems, report_recommendations)

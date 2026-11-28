@@ -9,17 +9,95 @@ import json
 import os
 import urllib.request
 from collections import Counter
+from datetime import datetime
 
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 
+
+def _hhmm(ts):
+    return ts[11:16]
+
+
 def _time_range(start, end):
     """'10:40 to 10:45', or with seconds if both are in the same minute: '10:40:00 to 10:40:48'."""
+    if start[11:19] == end[11:19]:
+        return start[11:19]
     if start[11:16] == end[11:16]:
         return "%s to %s" % (start[11:19], end[11:19])
     return "%s to %s" % (start[11:16], end[11:16])
 
-def _hhmm(ts):
-    return ts[11:16]
+
+# ---------- login judgement: real attack or a person who forgot their password? ----------
+
+def _is_internal(ip):
+    """True for company-network addresses: 10.x, 172.16-31.x, 192.168.x, 127.x."""
+    try:
+        a, b = [int(x) for x in (ip or "").split(".")[:2]]
+    except ValueError:
+        return False
+    return a in (10, 127) or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+
+def _user(e):
+    """Log lines from the database use "username"; the shared format uses "user"."""
+    return e.get("username", e.get("user"))
+
+
+def _seconds(ts):
+    return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").timestamp()
+
+
+def assess_logins(context):
+    """Look at the failed logins and decide how likely a brute-force attack is.
+
+    Signs of an attack (points): tries a few seconds apart (+2), 8 or more tries (+1),
+    an outside IP (+1), one IP trying 3+ usernames (+3, password spraying is a
+    strong sign on its own).
+    3+ points = "brute_force", 0-1 = "likely_forgotten", 2 = "unclear".
+    Returns None if there are no failed logins.
+    """
+    fails = sorted((e for e in context if e["event_type"] == "login_failed"), key=lambda e: e["timestamp"])
+    if not fails:
+        return None
+    ip = Counter(e["ip"] for e in fails).most_common(1)[0][0]
+    from_ip = [e for e in fails if e["ip"] == ip]
+    user = Counter(_user(e) for e in from_ip).most_common(1)[0][0]
+    users_tried = sorted({_user(e) for e in from_ip if _user(e)})
+    n = len(from_ip)
+    gap = (_seconds(from_ip[-1]["timestamp"]) - _seconds(from_ip[0]["timestamp"])) / (n - 1) if n > 1 else None
+    success = any(e["event_type"] == "login_success" and _user(e) == user
+                  and e["timestamp"] >= from_ip[0]["timestamp"] for e in context)
+    internal = _is_internal(ip)
+
+    points, reasons = 0, []
+    if gap is not None and gap <= 10:
+        points += 2
+        reasons.append("about %d seconds between tries, too fast for a person typing" % round(gap))
+    elif gap is not None:
+        reasons.append("about %d seconds between tries, normal for a person retyping" % round(gap))
+    if n >= 8:
+        points += 1
+        reasons.append("%d failed attempts" % n)
+    else:
+        reasons.append("only %d failed attempt%s" % (n, "" if n == 1 else "s"))
+    if internal:
+        reasons.append("from an internal IP (%s)" % ip)
+    else:
+        points += 1
+        reasons.append("from an outside IP (%s)" % ip)
+    if len(users_tried) >= 3:
+        points += 3
+        reasons.append("the same IP tried %d different usernames" % len(users_tried))
+
+    verdict = "brute_force" if points >= 3 else ("likely_forgotten" if points <= 1 else "unclear")
+    severity = {
+        ("brute_force", True): "critical", ("brute_force", False): "high",
+        ("unclear", True): "high", ("unclear", False): "medium",
+        ("likely_forgotten", True): "low", ("likely_forgotten", False): "low",
+    }[(verdict, success)]
+    return {"verdict": verdict, "severity": severity, "points": points, "user": user, "ip": ip,
+            "attempts": n, "seconds_between": gap, "internal": internal,
+            "users_tried": users_tried, "success": success, "reasons": reasons}
 
 
 def _facts(alerts, context):
@@ -38,7 +116,7 @@ def _facts(alerts, context):
         "processes": events["process_start"],
         "start": _hhmm(min([e["timestamp"] for e in context] + [alerts[0]["timestamp"]])),
         "end": _hhmm(max([e["timestamp"] for e in context] + [alerts[-1]["timestamp"]])),
-                "range": _time_range(min([e["timestamp"] for e in context] + [alerts[0]["timestamp"]]),
+        "range": _time_range(min([e["timestamp"] for e in context] + [alerts[0]["timestamp"]]),
                              max([e["timestamp"] for e in context] + [alerts[-1]["timestamp"]])),
     }
 
@@ -49,26 +127,51 @@ def template_report(alerts, context):
     who = f["users"][0] if f["users"] else (f["ips"][0] if f["ips"] else "unknown source")
     ip = f["ips"][0] if f["ips"] else "an unknown IP"
 
-    if f["failed"] >= 3 and f["success_after_fail"]:
+    a = assess_logins(context)
+    if a:
+        why = "; ".join(a["reasons"])
+        user, src = a["user"] or who, a["ip"]
+        if a["verdict"] == "brute_force" and a["success"]:
+            return (
+                "Brute-force login on %s" % user,
+                "%d failed logins for %s from %s, then a successful login (%s UTC). This looks like "
+                "password guessing: %s. The account is probably compromised." % (a["attempts"], user, src, f["range"], why),
+                "Lock %s's account and reset the password, check what it did after logging in, "
+                "and block %s." % (user, src),
+            )
+        if a["verdict"] == "brute_force":
+            return (
+                "Brute-force attempt on %s (no successful login)" % user,
+                "%d failed logins for %s from %s (%s UTC) and none worked. This looks like "
+                "password guessing: %s." % (a["attempts"], user, src, f["range"], why),
+                "Block %s. Check that %s's password is strong." % (src, user),
+            )
+        if a["verdict"] == "unclear":
+            return (
+                "Suspicious failed logins for %s" % user,
+                "%d failed logins for %s from %s%s (%s UTC). Some signs point to an attack, some don't: %s."
+                % (a["attempts"], user, src, ", then a successful login" if a["success"] else "", f["range"], why),
+                "Ask %s if these logins were theirs. If not, reset the password and block %s." % (user, src),
+            )
+        if a["success"]:
+            return (
+                "Failed logins, then a successful login for %s" % user,
+                "%d failed logins for %s from %s, then a successful login (%s UTC). Probably %s "
+                "forgot or mistyped the password: %s." % (a["attempts"], user, src, f["range"], user, why),
+                "Confirm with %s that it was them. No action needed if it was." % user,
+            )
         return (
-            "Possible brute-force login on %s" % who,
-            "%d failed logins for %s from %s, followed by a successful login (%s to %s UTC). "
-            "The password may have been guessed." % (f["failed"], who, ip, f["start"], f["end"]),
-            "Reset %s's password, check what the account did after logging in, and block %s." % (who, ip),
-        )
-    if f["failed"] >= 1 and not f["success_after_fail"]:
-        return (
-            "Failed login attempts for %s" % who,
-            "%d failed login(s) for %s from %s (%s to %s UTC). No successful login followed."
-            % (f["failed"], who, ip, f["start"], f["end"]),
-            "Check if %s is a real account. Block %s if the attempts continue." % (who, ip),
+            "Failed login attempts for %s" % user,
+            "%d failed login%s for %s from %s (%s UTC). No successful login followed. Low risk: %s."
+            % (a["attempts"], "" if a["attempts"] == 1 else "s", user, src, f["range"], why),
+            "Check if %s is a real account. Block %s if the attempts continue." % (user, src),
         )
     if f["blocked"] >= 5 and f["file_reads"]:
         return (
             "Possible data theft from %s" % ip,
             "%s scanned %d ports (blocked), then read files and made a large outbound "
-            "connection (%s to %s UTC). This looks like a scan followed by data being sent out."
-            % (ip, f["blocked"], f["start"], f["end"]),
+            "connection (%s UTC). This looks like a scan followed by data being sent out."
+            % (ip, f["blocked"], f["range"]),
             "Isolate %s, check which files were read, and find out what data was sent out." % ip,
         )
     if f["blocked"] >= 5:
@@ -141,10 +244,13 @@ def write_report(alerts, context, use_llm=True, llm=None):
         except Exception as e:  # any LLM problem -> keep the template report
             print("  LLM failed (%s), using template report" % e.__class__.__name__)
 
+    logins = assess_logins(context)
     return {
         "title": title,
         "summary": summary,
         "affected_systems": f["hosts"],
         "recommendations": recs,
         "source": source,
+        # the agent's own severity for login incidents (None = use the alerts' severity)
+        "severity": logins["severity"] if logins else None,
     }

@@ -16,7 +16,7 @@ from ingestion.ingest import main as ingest_main
 from agent.alerts import load_mock_alerts, get_new_alerts
 from agent.correlate import group_alerts, highest_severity
 from agent.investigate import investigate, get_incidents, main as agent_main
-from agent.report import template_report, write_report
+from agent.report import write_report, template_report, assess_logins, _is_internal
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "..", "..", "ingestion", "sample_logs")
 
@@ -75,13 +75,16 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(scan["alert_ids"], ["alert_003", "alert_004", "alert_005"])
         self.assertEqual(scan["severity"], "high")
 
-    def test_a06_brute_force_report(self):
-        """TC-A06: jsmith incident is critical, says brute force, names the host."""
+    def test_a06_forgotten_password_report(self):
+        """TC-A06: jsmith (5 slow tries from an internal IP, then success) is judged a
+        probable forgotten password: low severity, reasons given, names the host."""
         load_mock_alerts(self.conn)
         inc = [i for i in investigate(self.conn, use_llm=False) if "jsmith" in i["title"]][0]
-        self.assertEqual(inc["severity"], "critical")
-        self.assertIn("brute-force", inc["title"])
+        self.assertEqual(inc["severity"], "low")
+        self.assertNotIn("rute-force", inc["title"])
         self.assertIn("5 failed logins", inc["report"]["summary"])
+        self.assertIn("forgot", inc["report"]["summary"])
+        self.assertIn("internal IP", inc["report"]["summary"])
         self.assertEqual(inc["report"]["affected_systems"], ["auth-server-01"])
 
     def test_a07_saved_in_shared_format(self):
@@ -130,6 +133,14 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(highest_severity([alert(1, "x", sev="low"), alert(2, "x", sev="critical"),
                                            alert(3, "x", sev="medium")]), "critical")
 
+
+
+def login(ts, user, ip, ok=False):
+    """One auth log line as the agent sees it (database row)."""
+    return {"timestamp": ts, "event_type": "login_success" if ok else "login_failed",
+            "username": user, "ip": ip, "host": "auth-server-01", "raw_data": "-"}
+
+
 class PortScanReportTest(unittest.TestCase):
     # TC-A20: a port scan with a few open ports is a port scan, not data theft
     def test_scan_with_open_ports(self):
@@ -143,6 +154,49 @@ class PortScanReportTest(unittest.TestCase):
         self.assertEqual(title, "Port scan from 203.0.113.77")
         self.assertIn("18 were blocked and 2 were open", summary)
         self.assertIn("10:40:00 to 10:40:41", summary)
-        
+
+
+class LoginJudgementTest(unittest.TestCase):
+    def alert(self, ts, user, ip):
+        return [{"user": user, "ip": ip, "host": "auth-server-01", "timestamp": ts, "reason": "x"}]
+
+    # TC-A21: 10 fast tries from an outside IP, then success = brute force, critical
+    def test_brute_force(self):
+        ctx = [login("2026-11-01T06:15:%02dZ" % (i * 6), "rpatel", "198.51.100.23") for i in range(10)]
+        ctx.append(login("2026-11-01T06:16:05Z", "rpatel", "198.51.100.23", ok=True))
+        a = assess_logins(ctx)
+        self.assertEqual((a["verdict"], a["severity"], a["attempts"]), ("brute_force", "critical", 10))
+        title, summary, _ = template_report(self.alert("2026-11-01T06:16:05Z", "rpatel", "198.51.100.23"), ctx)
+        self.assertEqual(title, "Brute-force login on rpatel")
+        self.assertIn("outside IP", summary)
+
+    # TC-A22: 4 slow tries from an internal IP, then success = probably forgot the password, low
+    def test_forgotten_password(self):
+        ctx = [login("2026-11-01T09:0%d:00Z" % i, "amy", "10.0.0.15") for i in range(4)]
+        ctx.append(login("2026-11-01T09:04:30Z", "amy", "10.0.0.15", ok=True))
+        a = assess_logins(ctx)
+        self.assertEqual((a["verdict"], a["severity"]), ("likely_forgotten", "low"))
+        title, summary, recs = template_report(self.alert("2026-11-01T09:04:30Z", "amy", "10.0.0.15"), ctx)
+        self.assertIn("forgot", summary)
+        self.assertIn("Confirm with amy", recs)
+
+    # TC-A23: one IP trying many usernames (password spraying) = brute force even if slow
+    def test_password_spraying(self):
+        ctx = [login("2026-11-01T02:%02d:00Z" % i, u, "10.0.0.99") for i, u in enumerate(["amy", "bo", "cy", "di"])]
+        a = assess_logins(ctx)
+        self.assertEqual(a["verdict"], "brute_force")
+        self.assertEqual(a["users_tried"], ["amy", "bo", "cy", "di"])
+        self.assertFalse(a["success"])
+        self.assertEqual(a["severity"], "high")
+
+    # TC-A24: internal IP ranges, and no failed logins = no judgement
+    def test_internal_ip_and_none(self):
+        for ip in ("10.1.2.3", "172.16.0.1", "172.31.9.9", "192.168.1.45"):
+            self.assertTrue(_is_internal(ip), ip)
+        for ip in ("198.51.100.23", "172.32.0.1", "8.8.8.8", "", None):
+            self.assertFalse(_is_internal(ip), ip)
+        self.assertIsNone(assess_logins([login("2026-11-01T09:00:00Z", "amy", "10.0.0.15", ok=True)]))
+
+
 if __name__ == "__main__":
     unittest.main()
