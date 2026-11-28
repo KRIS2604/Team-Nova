@@ -16,6 +16,9 @@ Then it serves the dashboard and these endpoints:
     GET  /api/stats                       counts for the overview charts
     POST /api/alerts/<id>/feedback        {"is_false_positive": true | false | null}
     POST /api/incidents/<id>/status       {"status": "open" | "investigating" | "resolved"}
+    POST /api/upload?filename=..&source=auto   upload a log file (body = file text)
+    GET  /api/uploads                     upload history
+    GET  /samples/<auth|network|system|application>   example file to try uploading
 
 Options:
     --port 8000       (or the PORT environment variable, used by hosting sites)
@@ -43,6 +46,7 @@ from ingestion.ingest import ingest_path
 from ingestion.generate_logs import generate
 from agent.alerts import load_mock_alerts
 from agent.investigate import investigate, get_incidents
+from dashboard import uploads
 
 DASHBOARD_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(DASHBOARD_DIR)
@@ -145,6 +149,7 @@ def list_logs(conn, params):
     source, event_type, user, ip, host (comma-separated lists allowed),
     match=any (user/ip/host filters are joined with OR instead of AND),
     q (text anywhere in the line), start / end (UTC timestamps),
+    upload=<id> (only the lines loaded by that upload),
     alerts_only=1, limit (max 200), offset.
     Returns {"total": n, "items": [...]} newest first."""
     where, args = [], []
@@ -168,6 +173,13 @@ def list_logs(conn, params):
         where.append("l.timestamp >= ?"); args.append(one("start"))
     if one("end"):
         where.append("l.timestamp <= ?"); args.append(one("end"))
+    if one("upload"):
+        try:
+            rng = uploads.upload_id_range(conn, int(one("upload")))
+        except ValueError:
+            raise ValueError("upload must be a number")
+        where.append("CAST(substr(l.id, 5) AS INTEGER) BETWEEN ? AND ?")
+        args += list(rng) if rng else [0, -1]
     if one("alerts_only") in ("1", "true"):
         where.append("EXISTS (SELECT 1 FROM alerts a WHERE a.log_entry_id = l.id)")
     sql_where = (" WHERE " + " AND ".join(where)) if where else ""
@@ -245,6 +257,7 @@ def health(conn):
 class Handler(BaseHTTPRequestHandler):
     db_path = db.DEFAULT_DB
     quiet = False
+    use_llm = False
 
     def log_message(self, fmt, *args):
         if not self.quiet:
@@ -270,6 +283,20 @@ class Handler(BaseHTTPRequestHandler):
             with open(os.path.join(DASHBOARD_DIR, name), "rb") as f:
                 ctype = mimetypes.guess_type(name)[0] or "text/plain"
                 return self._send(200, f.read(), ctype + "; charset=utf-8")
+        sample = re.fullmatch(r"/samples/(\w+)", path)
+        if sample:
+            found = uploads.sample_file(sample.group(1))
+            if not found:
+                return self._error(404, "No example for '%s'" % sample.group(1))
+            name, text = found
+            body = text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if not path.startswith("/api/"):
             return self._error(404, "Page not found")
 
@@ -288,6 +315,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(400, str(e))
             if path == "/api/stats":
                 return self._send(200, stats(conn))
+            if path == "/api/uploads":
+                return self._send(200, uploads.list_uploads(conn))
             m = re.fullmatch(r"/api/incidents/([\w-]+)", path)
             if m:
                 inc = [i for i in get_incidents(conn, with_timeline=True) if i["id"] == m.group(1)]
@@ -299,7 +328,9 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
 
     def do_POST(self):
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
+        if path == "/api/upload":
+            return self._post_upload(parse_qs(query))
         feedback = re.fullmatch(r"/api/alerts/([\w-]+)/feedback", path)
         status = re.fullmatch(r"/api/incidents/([\w-]+)/status", path)
         if not (feedback or status):
@@ -326,6 +357,34 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, alert)
 
 
+    def _post_upload(self, params):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > uploads.MAX_BYTES:
+            # read and throw away the body (up to 50 MB) so the browser gets the
+            # error message instead of a dropped connection
+            left = min(length, 50 * 1024 * 1024)
+            while left > 0:
+                chunk = self.rfile.read(min(65536, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+            self.close_connection = True
+            return self._error(413, "File is too big (max 5 MB).")
+        content = self.rfile.read(length)
+        one = lambda k: (params.get(k) or [""])[0]
+        conn = db.connect(self.db_path)
+        try:
+            result = uploads.handle_upload(conn, one("filename"), content, one("source") or "auto",
+                                           use_llm=self.use_llm)
+        except ValueError as e:
+            return self._error(400, str(e))
+        finally:
+            conn.close()
+        return self._send(200, result)
+
     def _post_status(self, incident_id, body):
         if not isinstance(body, dict) or body.get("status") not in STATUSES:
             return self._error(400, 'Send {"status": "open", "investigating" or "resolved"}')
@@ -339,8 +398,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, inc)
 
 
+def _llm_on():
+    key = os.environ.get("OPENAI_API_KEY", "")
+    return bool(key) and key != "your-key-here"
+
+
 def make_server(db_path, host="127.0.0.1", port=8000, quiet=False):
-    handler = type("TeamNovaHandler", (Handler,), {"db_path": db_path, "quiet": quiet})
+    handler = type("TeamNovaHandler", (Handler,),
+                   {"db_path": db_path, "quiet": quiet, "use_llm": _llm_on()})
     return ThreadingHTTPServer((host, port), handler)
 
 
