@@ -14,8 +14,8 @@ import sys
 from datetime import datetime, timezone
 
 from ingestion.db import connect, DEFAULT_DB
-from agent.alerts import load_mock_alerts, get_new_alerts
-from agent.correlate import group_alerts, gather_context, highest_severity
+from agent.alerts import load_mock_alerts, get_new_alerts, get_incident_alerts
+from agent.correlate import group_alerts, gather_context, highest_severity, linked_to_any
 from agent.report import write_report
 from agent.timeline import get_timeline, format_timeline
 
@@ -25,40 +25,70 @@ def _next_incident_id(conn):
     return "inc_%03d" % (n + 1)
 
 
+def _find_open_incident(conn, group):
+    """An open incident that this group of new alerts belongs to (same user or IP,
+    within the time window of one of its alerts). Returns (incident_id, its_alerts) or None.
+    Resolved incidents are left alone: a new attack after that gets its own incident."""
+    for (inc_id,) in conn.execute("SELECT id FROM incidents WHERE status != 'resolved' ORDER BY id").fetchall():
+        old = get_incident_alerts(conn, inc_id)
+        if old and linked_to_any(group, old):
+            return inc_id, old
+    return None
+
+
 def investigate(conn, use_llm=True, llm=None):
     """Group all new alerts into incidents, write reports, save them.
 
-    Returns the list of incidents created (shared Incident format).
+    New alerts that belong to an open incident (same user or IP, close in time)
+    are added to it and its report is rewritten, instead of making a duplicate.
+    Returns the incidents created or updated (shared Incident format, plus
+    "updated": True for ones that already existed).
     """
     alerts = get_new_alerts(conn)
     created = []
     for group in group_alerts(alerts):
+        match = _find_open_incident(conn, group)
+        if match:
+            # Late alerts for an attack we already know about: add them to that
+            # incident and rewrite its report with everything we now know.
+            inc_id, old = match
+            group = sorted(old + group, key=lambda a: (a["timestamp"], a["id"]))
         context = gather_context(conn, group)
         report = write_report(group, context, use_llm=use_llm, llm=llm)
-        inc_id = _next_incident_id(conn)
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # login incidents: the agent judges the risk itself (see assess_logins);
         # everything else: the most serious alert in the group
         severity = report.get("severity") or highest_severity(group)
-        conn.execute(
-            """INSERT INTO incidents (id, title, status, severity, created_at,
-                   report_summary, report_affected_systems, report_recommendations)
-               VALUES (?, ?, 'open', ?, ?, ?, ?, ?)""",
-            (inc_id, report["title"], severity, now, report["summary"],
-             json.dumps(report["affected_systems"]), report["recommendations"]),
-        )
+        if match:
+            conn.execute(
+                """UPDATE incidents SET title = ?, severity = ?, report_summary = ?,
+                       report_affected_systems = ?, report_recommendations = ? WHERE id = ?""",
+                (report["title"], severity, report["summary"],
+                 json.dumps(report["affected_systems"]), report["recommendations"], inc_id))
+            now = conn.execute("SELECT created_at, status FROM incidents WHERE id = ?", (inc_id,)).fetchone()
+            created_at, status = now[0], now[1]
+        else:
+            inc_id = _next_incident_id(conn)
+            created_at, status = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "open"
+            conn.execute(
+                """INSERT INTO incidents (id, title, status, severity, created_at,
+                       report_summary, report_affected_systems, report_recommendations)
+                   VALUES (?, ?, 'open', ?, ?, ?, ?, ?)""",
+                (inc_id, report["title"], severity, created_at, report["summary"],
+                 json.dumps(report["affected_systems"]), report["recommendations"]),
+            )
         conn.executemany("UPDATE alerts SET incident_id = ? WHERE id = ?", [(inc_id, a["id"]) for a in group])
         conn.commit()
         created.append({
             "id": inc_id,
             "title": report["title"],
-            "status": "open",
+            "status": status,
             "severity": severity,
-            "created_at": now,
+            "created_at": created_at,
             "alert_ids": [a["id"] for a in group],
             "report": {k: report[k] for k in ("summary", "affected_systems", "recommendations")},
             "report_source": report["source"],
             "evidence_logs": len(context),
+            "updated": bool(match),  # True = existing incident got new alerts
         })
     return created
 
@@ -111,9 +141,9 @@ def main(argv=None):
         if not created:
             print("No new alerts to investigate.")
         for inc in created:
-            print("%s [%s] %s  <- %s  (%s report, %d related logs)" % (
+            print("%s [%s] %s  <- %s  (%s report, %d related logs)%s" % (
                 inc["id"], inc["severity"], inc["title"], ", ".join(inc["alert_ids"]),
-                inc["report_source"], inc["evidence_logs"]))
+                inc["report_source"], inc["evidence_logs"], "  UPDATED" if inc["updated"] else ""))
 
     if args.show:
         for inc in get_incidents(conn):

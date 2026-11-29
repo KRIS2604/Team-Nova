@@ -27,6 +27,11 @@ def _linked(a, b, window_minutes):
     return close and bool(same_user or same_ip)
 
 
+def linked_to_any(new_alerts, old_alerts, window_minutes=WINDOW_MINUTES):
+    """True if any new alert shares a user or IP with an old one and is close in time."""
+    return any(_linked(a, b, window_minutes) for a in new_alerts for b in old_alerts)
+
+
 def group_alerts(alerts, window_minutes=WINDOW_MINUTES):
     """Return a list of groups (each a list of alerts), oldest group first."""
     parent = list(range(len(alerts)))

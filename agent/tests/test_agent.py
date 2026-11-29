@@ -87,6 +87,44 @@ class AgentTests(unittest.TestCase):
         self.assertIn("internal IP", inc["report"]["summary"])
         self.assertEqual(inc["report"]["affected_systems"], ["auth-server-01"])
 
+    def _add_alert(self, alert_id, user, event="login_failed", nth=0):
+        """Insert a new alert on one of the user's log lines (like Detection would)."""
+        row = self.conn.execute(
+            "SELECT id, timestamp FROM log_entries WHERE username = ? AND event_type = ? "
+            "ORDER BY timestamp LIMIT 1 OFFSET ?", (user, event, nth)).fetchone()
+        self.conn.execute("INSERT INTO alerts VALUES (?, ?, NULL, ?, 'medium', 'late alert', NULL)",
+                          (alert_id, row["id"], row["timestamp"]))
+        self.conn.commit()
+
+    def test_a25_late_alert_joins_open_incident(self):
+        """TC-A25: a new alert for jsmith joins the open jsmith incident (no duplicate)."""
+        load_mock_alerts(self.conn)
+        first = investigate(self.conn, use_llm=False)
+        jsmith_id = [i for i in first if "jsmith" in i["title"]][0]["id"]
+        self._add_alert("late_001", "jsmith", nth=0)
+        again = investigate(self.conn, use_llm=False)
+        self.assertEqual(len(again), 1)
+        self.assertTrue(again[0]["updated"])
+        self.assertEqual(again[0]["id"], jsmith_id)
+        self.assertEqual(sorted(again[0]["alert_ids"]), ["alert_001", "alert_002", "late_001"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM incidents").fetchone()[0], 5)
+        saved = [i for i in get_incidents(self.conn) if i["id"] == jsmith_id][0]
+        self.assertIn("late_001", saved["alert_ids"])
+
+    def test_a26_resolved_incident_not_reopened(self):
+        """TC-A26: after the jsmith incident is resolved, a new alert makes a new incident."""
+        load_mock_alerts(self.conn)
+        first = investigate(self.conn, use_llm=False)
+        jsmith_id = [i for i in first if "jsmith" in i["title"]][0]["id"]
+        self.conn.execute("UPDATE incidents SET status = 'resolved' WHERE id = ?", (jsmith_id,))
+        self.conn.commit()
+        self._add_alert("late_002", "jsmith", nth=1)
+        again = investigate(self.conn, use_llm=False)
+        self.assertEqual(len(again), 1)
+        self.assertFalse(again[0]["updated"])
+        self.assertNotEqual(again[0]["id"], jsmith_id)
+        self.assertEqual(again[0]["alert_ids"], ["late_002"])
+
     def test_a07_saved_in_shared_format(self):
         """TC-A07: incidents are saved and read back in the shared Incident format."""
         load_mock_alerts(self.conn)
@@ -99,15 +137,18 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(investigate(self.conn, use_llm=False), [])  # nothing new the second time
 
     def test_a08_llm_report_used(self):
-        """TC-A08: when an LLM answers, its title/summary are used."""
-        fake = lambda a, c: ("LLM title", "LLM summary", "LLM recs")
-        rep = write_report([alert(1, "2026-10-14T10:00:00Z", user="bob")], [], llm=fake)
+        """TC-A08: when an LLM answers, its summary/recommendations are used; the title
+        stays the rules' verdict."""
+        fake = lambda prompt: ("LLM summary", "LLM recs")
+        a = [alert(1, "2026-10-14T10:00:00Z", user="bob")]
+        rep = write_report(a, [], llm=fake)
         self.assertEqual(rep["source"], "llm")
-        self.assertEqual(rep["title"], "LLM title")
+        self.assertEqual((rep["summary"], rep["recommendations"]), ("LLM summary", "LLM recs"))
+        self.assertEqual(rep["title"], write_report(a, [], use_llm=False)["title"])
 
     def test_a09_llm_failure_falls_back(self):
         """TC-A09 (error case): if the LLM fails, the template report is used."""
-        def broken(a, c):
+        def broken(prompt):
             raise ConnectionError("no internet")
         rep = write_report([alert(1, "2026-10-14T10:00:00Z", user="bob")], [], llm=broken)
         self.assertEqual(rep["source"], "template")
@@ -139,6 +180,40 @@ def login(ts, user, ip, ok=False):
     """One auth log line as the agent sees it (database row)."""
     return {"timestamp": ts, "event_type": "login_success" if ok else "login_failed",
             "username": user, "ip": ip, "host": "auth-server-01", "raw_data": "-"}
+
+
+class LLMSafetyTest(unittest.TestCase):
+    def jsmith_like(self):
+        ctx = [login("2026-11-01T09:0%d:00Z" % i, "amy", "10.0.0.15") for i in range(4)]
+        ctx.append(login("2026-11-01T09:04:30Z", "amy", "10.0.0.15", ok=True))
+        alerts = [{"user": "amy", "ip": "10.0.0.15", "host": "auth-server-01",
+                   "timestamp": "2026-11-01T09:04:30Z", "severity": "critical", "reason": "x"}]
+        return alerts, ctx
+
+    # TC-A27: the prompt carries the rules' verdict and reasons, and says not to change it
+    def test_prompt_has_verdict(self):
+        seen = {}
+        def fake(prompt):
+            seen["prompt"] = prompt
+            return "Amy mistyped her password.", "Check with Amy."
+        alerts, ctx = self.jsmith_like()
+        rep = write_report(alerts, ctx, llm=fake)
+        p = seen["prompt"]
+        self.assertIn("Do NOT change the conclusion", p)
+        self.assertIn("verdict=likely forgotten", p)
+        self.assertIn("internal IP", p)
+        self.assertIn("Failed logins, then a successful login for amy", p)
+        self.assertEqual(rep["severity"], "low")
+        self.assertEqual(rep["title"], "Failed logins, then a successful login for amy")
+
+    # TC-A28 (error case): empty or broken LLM answers fall back to the template text
+    def test_bad_llm_answers(self):
+        alerts, ctx = self.jsmith_like()
+        for bad in (lambda p: ("", "recs"), lambda p: (None, None), lambda p: ("ok", 5)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rep = write_report(alerts, ctx, llm=bad)
+            self.assertEqual(rep["source"], "template")
+            self.assertIn("forgot", rep["summary"])
 
 
 class PortScanReportTest(unittest.TestCase):

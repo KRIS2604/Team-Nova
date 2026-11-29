@@ -1,8 +1,11 @@
 """Write the incident report.
 
-If OPENAI_API_KEY is set, the agent asks an LLM to write the title, summary
-and recommendations. If there is no key, or the LLM call fails, it uses
-the built-in templates below, so the agent always produces a report.
+The rules below decide what happened: the title, the severity and the reasons
+(for example "brute force" vs "probably a forgotten password").
+If OPENAI_API_KEY is set, an LLM then writes the summary and recommendations,
+given the rules' verdict and the raw logs. It explains the verdict; it can't
+change it. If there is no key, the LLM is slow (OPENAI_TIMEOUT, default 10 s),
+or its answer is broken, the template text is used, so there is always a report.
 """
 
 import json
@@ -204,15 +207,26 @@ def template_report(alerts, context):
     )
 
 
-def _ask_llm(alerts, context, api_key, model):
-    """Ask the LLM for the report. Returns (title, summary, recommendations)."""
-    prompt = (
-        "You are a security analyst. Write a short incident report in plain English "
-        "for a new analyst. Reply with JSON only: "
-        '{"title": "...", "summary": "2-3 sentences", "recommendations": "1-2 sentences"}.\n\n'
-        "Alerts:\n" + json.dumps([{k: a[k] for k in ("timestamp", "severity", "reason", "user", "ip", "host")} for a in alerts], indent=1)
+def build_prompt(alerts, context, title, summary, logins=None):
+    """The question we send to the LLM: the rules' verdict + the evidence."""
+    verdict = "Our rules concluded: %s.\nWhat the rules found: %s" % (title, summary)
+    if logins:
+        verdict += "\nLogin check: verdict=%s, severity=%s, because %s." % (
+            logins["verdict"].replace("_", " "), logins["severity"], "; ".join(logins["reasons"]))
+    return (
+        "You are a security analyst writing for a new analyst. Use plain English.\n"
+        "Do NOT change the conclusion below - explain it using the evidence. "
+        "If it says the activity is probably harmless, do not call it an attack.\n"
+        'Reply with JSON only: {"summary": "2-3 sentences", "recommendations": "1-2 sentences"}.\n\n'
+        + verdict
+        + "\n\nAlerts:\n" + json.dumps([{k: a[k] for k in ("timestamp", "severity", "reason", "user", "ip", "host")}
+                                         for a in alerts], indent=1)
         + "\n\nRelated log lines:\n" + "\n".join(e["raw_data"] for e in context[:40])
     )
+
+
+def _ask_llm(prompt, api_key, model, timeout):
+    """Send the prompt. Returns (summary, recommendations)."""
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -222,15 +236,20 @@ def _ask_llm(alerts, context, api_key, model):
         "Authorization": "Bearer " + api_key,
         "Content-Type": "application/json",
     })
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     out = json.loads(data["choices"][0]["message"]["content"])
-    return out["title"], out["summary"], out["recommendations"]
+    return out.get("summary"), out.get("recommendations")
 
 
 def write_report(alerts, context, use_llm=True, llm=None):
-    """Return a report dict plus where it came from ("llm" or "template")."""
+    """Return a report dict plus where its text came from ("llm" or "template").
+
+    llm: optional function(prompt) -> (summary, recommendations), used by the tests
+    instead of calling OpenAI.
+    """
     f = _facts(alerts, context)
+    logins = assess_logins(context)
     api_key = os.environ.get("OPENAI_API_KEY", "")
     have_key = api_key and api_key != "your-key-here"
     source = "template"
@@ -238,15 +257,23 @@ def write_report(alerts, context, use_llm=True, llm=None):
 
     if use_llm and (have_key or llm):
         try:
-            ask = llm or (lambda a, c: _ask_llm(a, c, api_key, os.environ.get("OPENAI_MODEL", "gpt-4o-mini")))
-            title, summary, recs = ask(alerts, context)
+            prompt = build_prompt(alerts, context, title, summary, logins)
+            if llm:
+                llm_summary, llm_recs = llm(prompt)
+            else:
+                llm_summary, llm_recs = _ask_llm(prompt, api_key,
+                                                 os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+                                                 float(os.environ.get("OPENAI_TIMEOUT", "10")))
+            if not (isinstance(llm_summary, str) and llm_summary.strip()
+                    and isinstance(llm_recs, str) and llm_recs.strip()):
+                raise ValueError("LLM answer was empty or not text")
+            summary, recs = llm_summary.strip(), llm_recs.strip()
             source = "llm"
         except Exception as e:  # any LLM problem -> keep the template report
             print("  LLM failed (%s), using template report" % e.__class__.__name__)
 
-    logins = assess_logins(context)
     return {
-        "title": title,
+        "title": title,  # always from the rules, so the verdict can't change
         "summary": summary,
         "affected_systems": f["hosts"],
         "recommendations": recs,
